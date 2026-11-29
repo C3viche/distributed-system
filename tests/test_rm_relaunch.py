@@ -154,6 +154,93 @@ class RelaunchTests(unittest.TestCase):
         self.assertFalse(self.rm._connections[self.gfd].has_pending_output)
         self.assertFalse(self.rm._relaunches)
 
+    def replica_connection(self):
+        local, remote = socket.socketpair()
+        self.addCleanup(local.close)
+        self.addCleanup(remote.close)
+        remote.settimeout(0.2)
+        self.rm._connections[local] = BufferedJsonConnection(local)
+        self.rm._selector.register(local, selectors.EVENT_READ)
+        return local, remote
+
+    def test_join_before_delayed_add_waits_then_recovers_from_healthy_primary(self):
+        from distributed_system.rm.rm import Recovery
+
+        with patch('distributed_system.rm.rm.REPLICATION_MODE', 'passive'):
+            donor, _ = self.replica_connection()
+            self.rm.replicas['S1'] = Recovery(donor, recovery_id='seed', ready=True)
+            self.rm._bootstrapped = True
+            old_primary, _ = self.replica_connection()
+            self.rm.replicas['S2'] = Recovery(old_primary, recovery_id='old', ready=True)
+            self.rm.primary_id = 'S2'
+            self.delete()
+            self.assertEqual(self.rm.primary_id, 'S1')
+            self.tick(102)
+            # The restarted server's direct RM channel can beat the GFD relay.
+            joining, _ = self.replica_connection()
+            self.rm._handle_message(joining, {'type': 'join_request', 'replica_id': 'S2'})
+            self.assertIsNone(self.rm.replicas['S2'].recovery_id)
+            self.clock.return_value = 111.99
+            self.send(type='add_replica', replica_id='S2')
+            state = self.rm.replicas['S2']
+            self.assertEqual(state.donor, 'S1')
+            self.assertIsNotNone(state.recovery_id)
+            self.tick(112)
+            self.assertNotIn('S2', self.rm._relaunches)
+            self.rm._handle_message(joining, {'type': 'sync_complete', 'replica_id': 'S2',
+                                             'recovery_id': state.recovery_id})
+            self.assertTrue(state.ready)
+            self.assertEqual(self.rm.primary_id, 'S1')
+
+    def test_late_failure_after_return_does_not_schedule_another_restart(self):
+        self.delete()
+        self.tick(102)
+        self.assert_attempt(1)
+        self.send(type='add_replica', replica_id='S2')
+        self.send(type='relaunch_failed', replica_id='S2', reason='delayed failure')
+        self.tick(200)
+        self.assertFalse(self.rm._relaunches)
+        self.assertFalse(self.rm._connections[self.gfd].has_pending_output)
+
+    def test_late_uncorrelated_failure_cannot_advance_new_cycle(self):
+        self.delete()
+        self.tick(102)
+        self.assert_attempt(1)
+        self.send(type='add_replica', replica_id='S2')
+        self.delete()
+        self.tick(104)
+        self.assert_attempt(1)
+        # The current wire format cannot distinguish failures from old cycles.
+        # Such a report may affect the log, but must never accelerate retries.
+        self.send(type='relaunch_failed', replica_id='S2', reason='old cycle')
+        self.assertEqual(self.rm._relaunches['S2'].deadline, 114)
+        self.assertEqual(self.rm._relaunches['S2'].attempt, 1)
+        self.tick(114)
+        self.assert_attempt(2)
+
+    def test_closed_socket_event_in_same_selector_batch_is_skipped(self):
+        key = self.rm._selector.get_key(self.gfd)
+
+        def stale_batch(**kwargs):
+            self.rm._close_peer(self.gfd)
+            return [(key, selectors.EVENT_READ | selectors.EVENT_WRITE)]
+
+        with patch.object(self.rm._selector, 'select') as select:
+            calls = 0
+
+            def select_batch(**kwargs):
+                nonlocal calls
+                calls += 1
+                if calls == 1:
+                    return stale_batch(**kwargs)
+                raise KeyboardInterrupt
+
+            select.side_effect = select_batch
+            self.rm.host, self.rm.port = '127.0.0.1', 0
+            with self.assertRaises(KeyboardInterrupt):
+                self.rm.serve()
+        self.assertEqual(calls, 2)
+
     def test_status_includes_pending_attempt_and_failure(self):
         self.delete()
         self.tick(102)

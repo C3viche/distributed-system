@@ -13,11 +13,10 @@ from dataclasses import dataclass
 from uuid import uuid4
 
 from distributed_system.common import BufferedJsonConnection, log, set_process_id
-from distributed_system.config import PRIMARY_ID, REPLICATION_MODE, SERVERS, resolve_address
-
-RELAUNCH_DELAY = 2.0
-RELAUNCH_TIMEOUT = 10.0
-MAX_RELAUNCH_ATTEMPTS = 3
+from distributed_system.config import (
+    MAX_RELAUNCH_ATTEMPTS, PRIMARY_ID, RELAUNCH_DELAY, RELAUNCH_TIMEOUT,
+    REPLICATION_MODE, SERVERS, resolve_address,
+)
 
 STATUS_PRINT_INTERVAL = 5.0  # seconds between RM status lines, so the demo shows the whole picture
 
@@ -113,6 +112,7 @@ class ReplicationManager:
         return max(0.0, min(deadlines) - time.monotonic())
 
     def _handle_relaunch_failed(self, message: dict) -> None:
+        """Record a failed launch without advancing the retry deadline or count."""
         replica = self._replica(message.get("replica_id"))
         reason = message.get("reason")
         if not isinstance(reason, str):
