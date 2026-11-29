@@ -102,6 +102,11 @@ INFRASTRUCTURE: dict[str, dict[str, str | int]] = {
     },
 }
 
+# Replica restart policy: seconds before the first request and between attempts.
+RELAUNCH_DELAY = 2.0
+RELAUNCH_TIMEOUT = 10.0
+MAX_RELAUNCH_ATTEMPTS = 3
+
 REPLICA_LFDS = {"S1": "LFD1", "S2": "LFD2", "S3": "LFD3"}
 
 # Unified single lookup dictionary

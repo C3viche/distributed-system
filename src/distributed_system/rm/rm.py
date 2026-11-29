@@ -13,9 +13,21 @@ from dataclasses import dataclass
 from uuid import uuid4
 
 from distributed_system.common import BufferedJsonConnection, log, set_process_id
-from distributed_system.config import PRIMARY_ID, REPLICATION_MODE, SERVERS, resolve_address
+from distributed_system.config import (
+    MAX_RELAUNCH_ATTEMPTS, PRIMARY_ID, RELAUNCH_DELAY, RELAUNCH_TIMEOUT,
+    REPLICATION_MODE, SERVERS, resolve_address,
+)
 
 STATUS_PRINT_INTERVAL = 5.0  # seconds between RM status lines, so the demo shows the whole picture
+
+
+@dataclass
+class Relaunch:
+    """Restart attempts for one absence, independent of checkpoint recovery."""
+
+    deadline: float
+    attempt: int = 0
+    failed: bool = False
 
 
 @dataclass
@@ -35,6 +47,7 @@ class ReplicationManager:
         self.host, self.port = resolve_address("RM", host_override, port_override)
         self.membership: list[str] = []
         self.replicas: dict[str, Recovery] = {}
+        self._relaunches: dict[str, Relaunch] = {}
         self.primary_id: str | None = PRIMARY_ID
         self._snapshot_received = False
         self._bootstrapped = False
@@ -66,6 +79,56 @@ class ReplicationManager:
         """Queue a control message without blocking the event loop."""
         self._connections[sock].queue(message)
         self._selector.modify(sock, selectors.EVENT_READ | selectors.EVENT_WRITE)
+
+    def _tick_relaunches(self) -> None:
+        """Dispatch due attempts only with a current GFD membership view."""
+        if self._gfd is None or not self._snapshot_received:
+            return
+        now = time.monotonic()
+        for replica, state in list(self._relaunches.items()):
+            if replica in self.membership:
+                del self._relaunches[replica]
+                continue
+            if now < state.deadline:
+                continue
+            if state.attempt >= MAX_RELAUNCH_ATTEMPTS:
+                log(f"RM: giving up relaunching {replica} after {state.attempt} attempts",
+                    kind="failure")
+                del self._relaunches[replica]
+                continue
+            state.attempt += 1
+            state.failed = False
+            state.deadline = now + RELAUNCH_TIMEOUT
+            self._send(self._gfd, {"type": "relaunch_replica",
+                                   "replica_id": replica, "attempt": state.attempt})
+            log(f"RM: relaunching {replica} (attempt {state.attempt}/{MAX_RELAUNCH_ATTEMPTS})",
+                kind="state")
+
+    def _wait_timeout(self) -> float:
+        """Wake for status or a restart deadline without blocking other traffic."""
+        deadlines = [self._next_status]
+        if self._gfd is not None and self._snapshot_received:
+            deadlines.extend(state.deadline for state in self._relaunches.values())
+        return max(0.0, min(deadlines) - time.monotonic())
+
+    def _handle_relaunch_failed(self, message: dict) -> None:
+        """Record a failed launch without advancing the retry deadline or count."""
+        replica = self._replica(message.get("replica_id"))
+        reason = message.get("reason")
+        if not isinstance(reason, str):
+            raise ValueError("Expected a relaunch failure reason")
+        state = self._relaunches.get(replica)
+        if state is None or not state.attempt or state.failed or replica in self.membership:
+            return
+        # Accept the agreed protocol without attempt, and correlate it when supplied.
+        if "attempt" in message and (type(message["attempt"]) is not int
+                                     or message["attempt"] != state.attempt):
+            return
+        state.failed = True
+        log(f"RM: relaunch of {replica} attempt {state.attempt} failed: {reason}",
+            kind="failure")
+        # The sent request already counts as one attempt. Keep its deadline so
+        # failure reports and timeouts cannot consume two attempts or cause a burst.
 
     def _instruction(self, replica: str, state: Recovery) -> dict:
         """Describe the current transfer, or acknowledge a completed join."""
@@ -166,6 +229,12 @@ class ReplicationManager:
             parts.append(f"recovering {', '.join(recovering)}")
         if waiting:
             parts.append(f"waiting {', '.join(waiting)}")
+        if self._relaunches:
+            pending = ", ".join(
+                f"{name} (attempt {state.attempt}/{MAX_RELAUNCH_ATTEMPTS}"
+                f"{' failed' if state.failed else ''})"
+                for name, state in sorted(self._relaunches.items()))
+            parts.append(f"pending relaunches {pending}")
         log(f"RM status ({REPLICATION_MODE}): {' | '.join(parts)}", kind="role")
 
     def _publish_topology(self) -> None:
@@ -245,6 +314,10 @@ class ReplicationManager:
         if sock is not self._gfd:
             raise ValueError("GFD must register before reporting membership")
 
+        if kind == "relaunch_failed":
+            self._handle_relaunch_failed(message)
+            return
+
         primary = self.primary_id
         if REPLICATION_MODE != "passive" and "primary_id" in message:
             primary = message["primary_id"]
@@ -268,6 +341,16 @@ class ReplicationManager:
                 raise ValueError("Invalid membership snapshot count or duplicate members")
         else:
             raise ValueError("Unsupported RM message type")
+
+        # Only a previously observed member disappearing starts a cycle. Initial
+        # empty snapshots and duplicate deletes must not launch servers.
+        for removed in set(self.membership) - set(updated):
+            self._relaunches.setdefault(removed, Relaunch(time.monotonic() + RELAUNCH_DELAY))
+            log(f"RM: scheduling relaunch of {removed} in {RELAUNCH_DELAY:g}s", kind="state")
+        for member in updated:
+            if self._relaunches.pop(member, None) is not None:
+                log(f"RM: {member} returned; relaunch complete, awaiting normal recovery",
+                    kind="state")
 
         if primary in self.membership and primary not in updated:
             primary = None
@@ -311,7 +394,7 @@ class ReplicationManager:
                 self._print_membership()
                 while True:
                     self._print_status_if_time()
-                    wait = max(0.0, self._next_status - time.monotonic())
+                    wait = self._wait_timeout()
                     for key, events in self._selector.select(timeout=wait):
                         sock = key.fileobj
                         if sock is listener:
@@ -340,6 +423,7 @@ class ReplicationManager:
                         except (OSError, ValueError) as exc:
                             log(f"RM rejected/disconnected peer: {exc}", kind="failure")
                             self._close_peer(sock)
+                    self._tick_relaunches()
         finally:
             for sock in list(self._connections):
                 self._close_peer(sock)
