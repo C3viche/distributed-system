@@ -6,9 +6,9 @@ This project implements a complete distributed fault-tolerance infrastructure fe
 ## System Architecture
 The overall system models an asynchronous distributed application split into nodes that communicate over newline-delimited JSON TCP sockets:
 - **Server Replicas (`S1`, `S2`, `S3`)**: Stateful, deterministic server nodes. Each server maintains internal state (`my_state`) and handles incoming client requests and heartbeat checks.
-- **Local Fault Detector (`LFD1`, `LFD2`, `LFD3`)**: Resides on the same physical/virtual host as its assigned server replica. Sends periodic heartbeats to monitor replica health and reports crashes.
+- **Local Fault Detector (`LFD1`, `LFD2`, `LFD3`)**: Resides on the same physical/virtual host as its assigned server replica. Sends periodic heartbeats to monitor replica health, reports crashes, and relaunches its replica when the RM asks.
 - **Global Fault Detector (`GFD`)**: Aggregates local health notifications from all LFDs, maintains central system group membership, and broadcasts membership updates.
-- **Replication Manager (`RM`)**: Tracks GFD liveness and coordinates replica joins and recovery; automatic replica relaunch is deferred to M5.
+- **Replication Manager (`RM`)**: Tracks GFD liveness and coordinates replica joins and recovery, and requests a relaunch when a replica dies.
 - **Clients (`C1`, `C2`, `C3`)**: Independent client processes issuing requests with unique `<client_id, replica_id, request_num>` tuples.
 
 ## Prerequisites & Installation
@@ -49,7 +49,165 @@ Heartbeat frequency and timeout remain CLI options (`--heartbeat-freq` and
 3. Put the four addresses into `.env`. The replica 1 laptop's IP goes in `S1_HOST` and `LFD1_HOST`, replica 2's in `S2_HOST` and `LFD2_HOST`, and so on. The client laptop's IP goes in `GFD_HOST`. The ports can stay as they are. Every laptop should end up with the same `.env`, so it is easiest to have one person fill it in and share it.
 4. The first time a process listens on a port, macOS will ask whether to allow incoming connections. Allow it. If a client cannot reach a server, this prompt is usually the reason.
 
-## Milestone #2 Execution Guide
+<details open>
+<summary><h2>Milestone #5: Auto-Recovery and Multiple Faults</h2></summary>
+
+Milestone #5 is the M4 system with one change: nobody restarts a dead replica by
+hand. When a replica dies, the RM asks for it to be relaunched, the GFD passes
+the request to that replica's LFD, and the LFD starts the server again in a new
+Terminal window. The new server then joins and recovers exactly as in M4. This
+works for repeated faults, in both active and passive mode, while clients keep
+sending.
+
+### Running M5
+
+Everyone uses the same `.env`. Set the mode there before starting anything:
+
+```bash
+REPLICATION_MODE=active    # or passive
+PRIMARY_ID=S1              # passive only: any of S1, S2, S3
+CHECKPOINT_FREQ=1
+```
+
+Then start the processes in this order. Each command gets its own Terminal
+window, opened in the repo folder.
+
+```bash
+# Laptop 4 (RM, GFD, clients)
+uv run rm
+uv run gfd
+
+# Laptops 1, 2, 3: the LFD first, then its server
+uv run lfd --id LFD1       # LFD2 on laptop 2, LFD3 on laptop 3
+uv run server --id S1      # S2 on laptop 2, S3 on laptop 3
+
+# Laptop 4, once the RM shows all three replicas ready
+uv run client --id C1
+uv run client --id C2
+uv run client --id C3
+```
+
+After this, nobody types the server command again. To inject a fault, press
+Ctrl-C in a server window (or `kill -9` it). A frozen server (`kill -STOP`) is
+also detected and replaced.
+
+Three rules that matter for the relaunch:
+
+- **Put the mode in `.env`, not on the command line.** The relaunched server
+  starts in a fresh window and only sees `.env`.
+- **Start each LFD from the repo folder.** The relaunch command runs in the
+  LFD's working directory.
+- **Try one relaunch on each replica laptop before the demo.** The first time,
+  macOS may ask for permission to control Terminal, and the new window needs
+  `uv` on its `PATH`.
+
+### What happens when a replica dies
+
+Example: S2 is killed.
+
+1. LFD2 stops getting heartbeat replies from S2 and tells the GFD
+   (`delete_replica`). The GFD drops S2 from membership and tells the RM. This
+   part is unchanged from M4.
+2. The RM waits 2 seconds, so "2 members" is visible, then sends
+   `relaunch_replica` to the GFD.
+3. The GFD forwards `relaunch_replica` to LFD2.
+4. LFD2 kills the old S2 process if it is still around (it may be frozen rather
+   than dead), then opens a new Terminal window running `uv run server --id S2`.
+5. The new S2 registers with LFD2 and sends its process id. LFD2 reports
+   `add_replica`, and the GFD and RM are back to 3 members.
+6. S2 sends `join_request` to the RM and recovers from a donor, as in M4. In
+   passive mode it always comes back as a backup.
+7. If S2 is not back within 10 seconds, the RM asks again, up to 3 attempts. If
+   LFD2 cannot start the server, it sends `relaunch_failed` back through the GFD.
+
+What each console prints for one kill:
+
+```text
+LFD2   S2 has died
+LFD2   LFD2: delete replica S2
+GFD    GFD: 2 members: S1, S3
+RM     RM: scheduling relaunch of S2 in 2s
+RM     RM: 2 members: S1, S3
+RM     RM: relaunching S2 (attempt 1/3)
+GFD    GFD forwards relaunch_replica for S2 to LFD2 (attempt 1)
+LFD2   LFD2: relaunching S2                      <- new S2 window opens
+LFD2   S2 registered with LFD2
+RM     RM: S2 returned; relaunch complete, awaiting normal recovery
+RM     RM: 3 members: S1, S3, S2
+RM     RM: S2 recovering from donor S1
+RM     RM: S2 synchronized and ready
+```
+
+If the dead replica was the passive primary, a backup also prints
+`S1 promoted to primary`, and the relaunched replica prints
+`S2 (backup): primary is S1`. Every 5 seconds the RM prints one status line with
+the whole picture, for example
+`RM status (active): ready S1, S3 | pending relaunches S2 (attempt 1/3)`.
+
+Each client prints its longest wait between replies when it exits
+(`C1 longest reply gap: 2.009 s`). With the default one request per second, a
+fault adds about one second to a single request.
+
+### Messages and timings
+
+```json
+{"type":"relaunch_replica","replica_id":"S2","attempt":1}
+{"type":"relaunch_failed","replica_id":"S2","reason":"..."}
+{"type":"registration","replica_id":"S2","pid":12345}
+```
+
+`relaunch_replica` goes RM → GFD → LFD. `relaunch_failed` goes LFD → GFD → RM.
+`registration` is the existing server → LFD message with `pid` added. A
+successful relaunch needs no extra message: the normal `add_replica` confirms it.
+
+| Setting | Value | Where |
+|---|---|---|
+| Wait before the first relaunch request | 2 s | `RELAUNCH_DELAY` in `config.py` |
+| Wait before asking again | 10 s | `RELAUNCH_TIMEOUT` in `config.py` |
+| Attempts before giving up | 3 | `MAX_RELAUNCH_ATTEMPTS` in `config.py` |
+| Command the LFD runs | `uv run server --id {replica_id}` | `SERVER_COMMAND` in `.env` |
+| LFD ignores repeat requests for | 5 s | `RELAUNCH_COOLDOWN` in `.env` |
+
+### Demo scenarios
+
+| Step | Active | Passive |
+|---|---|---|
+| 1 | RM, GFD, and LFDs start clean | same |
+| 2 | S1, S2, S3 join | same, with `PRIMARY_ID` as the primary |
+| 3 | C1, C2, C3 send requests | same, with checkpoints to the backups |
+| 4 | Kill any replica | Kill the primary; a backup is elected |
+| 5 | It is relaunched and recovers | It is relaunched as a backup |
+| 6 | Kill the same replica again | Kill that backup again |
+| 7 | Kill a different replica | Kill the other backup |
+
+After every kill the system returns to three replicas with no manual steps.
+
+### Tests
+
+```bash
+uv run python -m unittest discover -s tests
+uv run python -m unittest discover -s tests -p "test_network_delay.py" -v
+```
+
+The full suite takes about three minutes. `test_network_delay.py` runs the
+kill sequences above on localhost with a delay on every link that would cross
+laptops, using the real RM → GFD → LFD relaunch (the server starts in the
+background, with no Terminal window). It checks that all replicas end with the
+same state, that no client request is skipped, and that only the killed replicas
+are relaunched. It does not replace a four-laptop rehearsal.
+
+### Limits
+
+- The RM and GFD are single points of failure. If either dies, restart the
+  whole system.
+- After 3 failed attempts the RM gives up on that replica; start it by hand.
+- The Terminal-window relaunch is tested on macOS. The Windows path is untested.
+
+</details>
+
+<details>
+<summary><h2>Milestone #2 Execution Guide</h2></summary>
+
 Milestone #2 runs three active replicas with an LFD each, a GFD that tracks membership, and three clients that send every request to all replicas and discard duplicate replies.
 
 ### Laptop division
@@ -166,7 +324,11 @@ The GFD channel uses these JSON-line messages (server heartbeats retain the M1 f
 {"type":"membership","members":["S1","S2"],"member_count":2}
 ```
 
-## Milestone #3 Execution Guide
+</details>
+
+<details>
+<summary><h2>Milestone #3 Execution Guide</h2></summary>
+
 Milestone #3 switches the system from active to warm-passive replication without
 changing the fault-detection infrastructure. One replica, the primary, serves
 all client requests. The other two are warm backups: alive and heartbeated by
@@ -410,8 +572,10 @@ The `S2 (backup): ignoring request from C1` line only appears if a client misrou
 - **Primary designation.** `PRIMARY_ID=S1` in `.env` is read by both the server (role = primary vs backup) and the clients (who to send to). The project guide says the primary is "the first replica to show up"; we make that explicit and launch S1 first. The Replication Manager replaces this static assignment in Milestone #4.
 - **Secondary channel.** The primary dials each backup on the backup's existing listen port (two TCP connections, S1→S2 and S1→S3). The first message is `register_primary`, which retags that socket so later `checkpoint` payloads are applied instead of being treated as client requests. `checkpoint_freq` is a CLI parameter (`--checkpoint-freq`, default 1 Hz); `checkpoint_count` starts at 1 and is sent with `my_state` on every checkpoint. The timer lives in the same `select` loop (no threads).
 - **Why backups still accept client connections.** Rubric step 7 requires each client to open three TCP connections. Backups accept the socket, ignore any request (`S2 (backup): ignoring request from C1`), and do not reply. Clients never promote a backup themselves.
-- **What this demo does not show.** Primary crash, primary re-election, recovery of a dead backup, state transfer on relaunch, and the RM. Those are covered by the Milestone #4 scenarios below.
+- **What this demo does not show.** Primary crash, primary re-election, recovery of a dead backup, state transfer on relaunch, and the RM. Those are covered by the Milestone #4 scenarios.
 - **Log colors to watch.** Yellow = client/server request/reply; magenta = heartbeats; green = `my_state`; blue = registration / checkpoint-channel open; cyan = membership; light cyan = checkpoint send/receive; red = deaths and socket tear-downs. Confirm on each teammate's terminal that light cyan is distinct from heartbeat magenta.
+
+</details>
 
 ## Wire Protocol & Logging Format
 
@@ -482,13 +646,14 @@ Console outputs are timestamped in UTC and the rest of the line is color-coded b
 - Light cyan: Checkpoint send and receive (primary $\leftrightarrow$ backups)
 - Red: Process failures & socket tear-downs
 
-## Milestone #4: RM and Integration
+<details>
+<summary><h2>Milestone #4: RM and Integration</h2></summary>
 
 The integration branch connects GFD membership, server admission, and RM readiness.
 Real-process tests cover fresh startup, active recovery during live traffic,
 passive backup recovery, and primary failover with three replicas and three
 clients. Request history prevents duplicate application across retries and recovery.
-Automatic replica relaunch belongs to M5.
+Automatic replica relaunch was added in M5 (see the Milestone #5 section).
 
 ### RM protocol
 
@@ -679,11 +844,13 @@ bash -n run_all.sh
 REPLICATION_MODE=active uv run python -m unittest discover -s tests -v
 ```
 
+</details>
+
 ## Project Milestones Roadmap
 - Milestone #1: Single stateful server replica (`S1`), 3 clients, and `LFD1` heartbeat monitoring.
 - Milestone #2: Active replication across 3 replicas (`S1`, `S2`, `S3`), `GFD` membership tracking, and client-side duplicate suppression.
-- Milestone #3 (Current): Warm passive replication with primary-to-backup state checkpointing.
+- Milestone #3: Warm passive replication with primary-to-backup state checkpointing.
 - Milestone #4: Integrated Fault-Tolerance infrastructure (`RM` + `GFD` + `LFD`s) with manual crash recovery.
-- Milestone #5: Full fault-tolerance standard featuring multi-fault handling and automated `RM` recovery.
+- Milestone #5 (Current): Full fault-tolerance standard featuring multi-fault handling and automated `RM` recovery.
 
 *AI was used as assistance in the making of this document*
